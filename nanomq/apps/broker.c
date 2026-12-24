@@ -85,6 +85,26 @@
 
 volatile sig_atomic_t keepRunning = 1;
 
+#if defined(NANO_PLATFORM_WINDOWS)
+#include <windows.h>
+// Windows has no sigaction: without this handler Ctrl+C / console close / shutdown kill the
+// process at once and the shutdown flush (SQLite staging cache, ctx_msgs) never runs.
+static BOOL WINAPI
+win_ctrl_handler(DWORD type)
+{
+	log_warn("console control event %lu received, stopping the broker", (unsigned long) type);
+	keepRunning = 0;
+	if (type == CTRL_CLOSE_EVENT || type == CTRL_LOGOFF_EVENT || type == CTRL_SHUTDOWN_EVENT) {
+		// Windows kills the process when this handler returns: wait for main to finish the flush.
+		// The process exits by itself when main is done, so this is only an upper bound. What
+		// the shutdown flush has to write is what is still in RAM (the staging cache and the
+		// ctx_msgs queue, a few thousand messages, milliseconds), never the backlog in SQLite.
+		Sleep(20000);
+	}
+	return TRUE;
+}
+#endif
+
 #if (defined DEBUG) && (defined ASAN)
 void
 intHandler(int dummy)
@@ -116,10 +136,11 @@ void sig_handler(int signum)
 {
 	log_error("signal signumber: %d received!\n", signum);
 
-	if (signum == SIGINT || signum == SIGABRT || signum == SIGSEGV) {
+	if (signum == SIGABRT || signum == SIGSEGV) {
 		exit(EXIT_FAILURE);
 	}
-	if (signum == SIGILL || signum == SIGTERM)
+	// SIGINT now stops the broker through the normal shutdown path (it used to exit() at once)
+	if (signum == SIGILL || signum == SIGTERM || signum == SIGINT)
 		keepRunning = 0;
 }
 #endif
@@ -1685,6 +1706,10 @@ broker(conf *nanomq_conf)
 			fprintf(stderr, "Cannot install signal %d handler: %s.\n", all_signals[i], strerror(errno));
 		}
 	} while (all_signals[i++] != SIGTERM);
+#else
+	if (!SetConsoleCtrlHandler(win_ctrl_handler, TRUE)) {
+		fprintf(stderr, "Cannot install the console control handler.\n");
+	}
 #endif
 #endif
 #endif // !defined(__ZEPHYR__)
