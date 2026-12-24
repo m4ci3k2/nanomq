@@ -31,6 +31,7 @@ NNG_DECL bool bridge_sub_handler(nano_work *work);
 NNG_DECL void bridge_pub_handler(nano_work *work);
 NNG_DECL int  bridge_client(
      nng_socket *sock, conf *config, conf_bridge_node *bridge_conf);
+NNG_DECL void bridge_sqlite_flush_all(void);
 NNG_DECL int hybrid_bridge_client(
     nng_socket *sock, conf *config, conf_bridge_node *node);
 

@@ -101,6 +101,41 @@ bridge_resend_on_connect(conf_bridge_node *node)
 	}
 }
 
+#if defined(NNG_SUPP_SQLITE)
+// every bridge's sqlite option, so the broker can flush staged msgs on shutdown
+static nng_mqtt_sqlite_option *g_sqlite_opts[64];
+static int                     g_sqlite_opt_n = 0;
+static conf_bridge_node       *g_sqlite_nodes[64];
+#endif
+
+static nng_mqtt_sqlite_option *
+bridge_node_sqlite(conf_bridge_node *node)
+{
+#if defined(NNG_SUPP_SQLITE)
+	for (int i = 0; i < g_sqlite_opt_n; i++) {
+		if (g_sqlite_nodes[i] == node) {
+			return g_sqlite_opts[i];
+		}
+	}
+#endif
+	(void) node;
+	return NULL;
+}
+
+void
+bridge_sqlite_flush_all(void)
+{
+#if defined(NNG_SUPP_SQLITE)
+	for (int i = 0; i < g_sqlite_opt_n; i++) {
+		if (g_sqlite_nodes[i] != NULL && g_sqlite_nodes[i]->ctx_msgs != NULL) {
+			nng_mqtt_sqlite_spill_lmq(g_sqlite_opts[i], g_sqlite_nodes[i]->ctx_msgs,
+			    (int) (g_sqlite_nodes[i]->max_send_queue_len > 0 ? g_sqlite_nodes[i]->max_send_queue_len : 1));
+		}
+		nng_mqtt_sqlite_flush_cache(g_sqlite_opts[i]);
+	}
+#endif
+}
+
 static int
 apply_sqlite_config(
     nng_socket *sock, conf *parent, conf_bridge_node *config,
@@ -139,6 +174,14 @@ apply_sqlite_config(
 	}
 
 	nng_mqtt_set_sqlite_conf(opt, config, config->name, config->proto_ver, &config->sqlite);
+	if (g_sqlite_opt_n < 64) {
+		g_sqlite_nodes[g_sqlite_opt_n] = config;
+		g_sqlite_opts[g_sqlite_opt_n++] = opt;
+	} else {
+		log_error("Bridge '%s': more than 64 bridges with a SQLite cache, this one is NOT flushed "
+		          "at shutdown: messages still in RAM are lost on a graceful stop",
+		    config->name != NULL ? config->name : "<unnamed>");
+	}
 
 	// init sqlite db; on the first start of a per-node file, carry over what
 	// this node had cached in the pre-per-node shared database.
@@ -2223,10 +2266,23 @@ bridge_pub_handler(nano_work *work)
 						node->address, work->ctx.id);
 				} else if (node->ctx_msgs != NULL) {
 					if (nng_lmq_full(node->ctx_msgs)) {
-						log_warn("Cached Message in ctx_msgs is lost!");
-						nng_msg *tmsg = NULL;
-						if (nng_lmq_get(node->ctx_msgs, &tmsg) == 0)
-							nng_msg_free(tmsg);
+						// never drop: move the oldest queued msgs to the SQLite cache in one batch
+						nng_mqtt_sqlite_option *sq = bridge_node_sqlite(node);
+						int moved = 0;
+						if (sq != NULL) {
+							moved = nng_mqtt_sqlite_spill_lmq(sq, node->ctx_msgs, 512);
+							if (moved <= 0) {
+								// one retry with a small batch (a failure caused by the size of
+								// the batch, e.g. memory, should not cost a message)
+								moved = nng_mqtt_sqlite_spill_lmq(sq, node->ctx_msgs, 32);
+							}
+						}
+						if (moved <= 0 || nng_lmq_full(node->ctx_msgs)) {
+							log_warn("Cached Message in ctx_msgs is lost!");
+							nng_msg *tmsg = NULL;
+							if (nng_lmq_get(node->ctx_msgs, &tmsg) == 0)
+								nng_msg_free(tmsg);
+						}
 					}
 					if (nng_lmq_put(node->ctx_msgs, bridge_msg) != 0) {
 						log_warn("Msg lost! put msg to ctx_msgs failed!");

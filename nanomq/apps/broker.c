@@ -1134,6 +1134,8 @@ broker_release_workers(
 		nng_aio_free(node->resend_aio);
 		node->resend_aio = NULL;
 	}
+	// aios are stopped: persist msgs still staged in RAM before the process exits
+	bridge_sqlite_flush_all();
 	for (size_t i = 0; i < num_work; i++) {
 		nng_free(works[i]->pipe_ct, sizeof(struct pipe_content));
 		nng_free(works[i], sizeof(struct work));
