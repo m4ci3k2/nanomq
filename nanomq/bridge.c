@@ -131,6 +131,9 @@ bridge_resend_on_connect(conf_bridge_node *node)
 // every bridge's sqlite option, so the broker can flush staged msgs on shutdown
 static nng_mqtt_sqlite_option *g_sqlite_opts[64];
 static int                     g_sqlite_opt_n = 0;
+// QoS 1 publishes that reached a bridge without a held PUBACK (ack_after_durable on); allocated
+// once when the feature is configured, NULL otherwise.
+static nng_atomic_u64         *g_unprotected = NULL;
 static conf_bridge_node       *g_sqlite_nodes[64];
 #endif
 
@@ -169,6 +172,8 @@ bridge_sqlite_flush_all(void)
 		}
 		log_warn("SHUTDOWN-FLUSH: bridge %d done, %d ctx_msgs spilled", i, spilled);
 	}
+	// the flushes above released the last held PUBACKs: send them and stop the ack thread
+	nng_nano_ack_after_durable_fini();
 #endif
 }
 
@@ -193,6 +198,14 @@ apply_sqlite_config(
 	}
 	// A disabled cache opens no file, so say nothing about it.
 	if (config->sqlite.enable) {
+		if (config->sqlite.ack_after_durable) {
+			if (g_unprotected == NULL) {
+				(void) nng_atomic_alloc64(&g_unprotected);
+			}
+			nng_nano_ack_after_durable_enable(true, config->sqlite.ack_in_order);
+			log_warn("Bridge '%s': PUBACK is held until the message is durable (ack_after_durable)",
+			    config->name != NULL ? config->name : "<unnamed>");
+		}
 		if (config->sqlite.mounted_file_path == NULL) {
 			log_warn("Bridge '%s': Bridge Cache path is not set, "
 			         "falling back to the current directory (%s)",
@@ -2291,10 +2304,35 @@ bridge_pub_handler(nano_work *work)
 
 			nng_strfree(mapped);
 			if (bridge_msg == NULL) continue;
+			// persist-before-ack: the publisher's PUBACK is held until every bridged copy
+			// is committed to SQLite or acknowledged by the sink (see nmq_mqtt.c)
+			if (node->sqlite.enable && node->sqlite.ack_after_durable && nng_nano_ack_after_durable()) {
+				// The parked reference lives on work->msg until server_cb takes it, after all
+				// bridges have run (so this get can only return it, never a freed one: take
+				// clears the field). A QoS 1/2 publish without a token means the ack was not
+				// parked (token allocation failed) or someone took it too early: the bridged
+				// copy is then not protected, say so.
+				void *ack_tok = nng_msg_get_ack_token(work->msg);
+				if (ack_tok != NULL) {
+					nng_msg_set_ack_token(bridge_msg, nng_nano_ack_token_ref(ack_tok));
+				} else if (work->pub_packet->fixed_header.qos == 1 && g_unprotected != NULL) {
+					// worker threads run this concurrently: atomic counter, log the first and
+					// then every 10,000th
+					nng_atomic_inc64(g_unprotected);
+					uint64_t n = nng_atomic_get64(g_unprotected);
+					if (((n - 1) % 10000) == 0) {
+						log_warn("Bridge '%s': a QoS 1 publish reached the bridge without a held PUBACK, "
+						         "this copy is not protected by ack_after_durable (%llu so far)",
+						    node->name != NULL ? node->name : "<unnamed>", (unsigned long long) n);
+					}
+				}
+			}
 
 			int encode_rv = node->proto_ver == MQTT_PROTOCOL_VERSION_v5 ?
 			    nng_mqttv5_msg_encode(bridge_msg) : nng_mqtt_msg_encode(bridge_msg);
 			if (encode_rv != 0) {
+				// the free drops the copy's token reference, so a failed encode cannot hold
+				// the publisher's PUBACK back
 				nng_msg_free(bridge_msg);
 				continue;
 			}

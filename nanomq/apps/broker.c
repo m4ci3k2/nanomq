@@ -711,6 +711,14 @@ server_cb(void *arg)
 			}
 #endif
 		}
+		// persist-before-ack: bridged copies hold their own references to the PUBACK; drop
+		// this message's reference. Messages that were not bridged are acked right away.
+		if (work->msg != NULL) {
+			void *ack_tok = nng_msg_take_ack_token(work->msg);
+			if (ack_tok != NULL) {
+				nng_nano_ack_token_unref(ack_tok);
+			}
+		}
 		//check webhook & rule engine
 		conf_web_hook *hook_conf = &(work->config->web_hook);
 		uint8_t rule_opt = RULE_ENG_OFF;
