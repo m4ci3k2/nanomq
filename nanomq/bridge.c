@@ -127,11 +127,21 @@ bridge_sqlite_flush_all(void)
 {
 #if defined(NNG_SUPP_SQLITE)
 	for (int i = 0; i < g_sqlite_opt_n; i++) {
+		int spilled = 0;
+		log_warn("SHUTDOWN-FLUSH: bridge %d: spilling ctx_msgs and flushing staging cache", i);
 		if (g_sqlite_nodes[i] != NULL && g_sqlite_nodes[i]->ctx_msgs != NULL) {
-			nng_mqtt_sqlite_spill_lmq(g_sqlite_opts[i], g_sqlite_nodes[i]->ctx_msgs,
+			spilled = nng_mqtt_sqlite_spill_lmq(g_sqlite_opts[i], g_sqlite_nodes[i]->ctx_msgs,
 			    (int) (g_sqlite_nodes[i]->max_send_queue_len > 0 ? g_sqlite_nodes[i]->max_send_queue_len : 1));
 		}
-		nng_mqtt_sqlite_flush_cache(g_sqlite_opts[i]);
+		if (g_sqlite_nodes[i] != NULL && g_sqlite_nodes[i]->ctx_msgs != NULL &&
+		    !nng_lmq_empty(g_sqlite_nodes[i]->ctx_msgs)) {
+			log_error("SHUTDOWN-FLUSH: bridge %d: ctx_msgs NOT persisted, those messages are lost", i);
+		}
+		int frv = nng_mqtt_sqlite_flush_cache(g_sqlite_opts[i]);
+		if (frv != 0) {
+			log_error("SHUTDOWN-FLUSH: bridge %d: staging cache NOT persisted (%d), those messages are lost", i, frv);
+		}
+		log_warn("SHUTDOWN-FLUSH: bridge %d done, %d ctx_msgs spilled", i, spilled);
 	}
 #endif
 }
