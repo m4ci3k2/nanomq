@@ -49,6 +49,14 @@ static nng_thread *hybrid_thr;
 
 static void bridge_resend_cb(void *arg);
 
+// One slot per sender that drains ctx_msgs. A single sender made the drain rate
+// 1 / (sink ack latency), about 100 msg/s while a replay loads the sink.
+typedef struct {
+	conf_bridge_node *node;
+	nng_aio          *aio;
+	bool              busy;
+} bridge_resend_slot;
+
 static void
 bridge_aio_fini(conf_bridge_node *node)
 {
@@ -58,8 +66,13 @@ bridge_aio_fini(conf_bridge_node *node)
 	    node->bridge_aio_count * sizeof(*node->bridge_aio));
 	node->bridge_aio = NULL;
 	node->bridge_aio_count = 0;
-	nng_aio_free(node->resend_aio);
-	node->resend_aio = NULL;
+	bridge_resend_slot *slots = node->resend_slots;
+	for (size_t i = 0; slots != NULL && i < node->resend_count; ++i)
+		nng_aio_free(slots[i].aio);
+	if (slots != NULL)
+		nng_free(slots, node->resend_count * sizeof(*slots));
+	node->resend_slots = NULL;
+	node->resend_count = 0;
 }
 
 // Publish the array only after all senders and the shared retry AIO exist.
@@ -71,20 +84,32 @@ bridge_aio_init(conf_bridge_node *node, uint64_t count)
 	size_t size = (size_t) count;
 	nng_aio **aios = nng_zalloc(size * sizeof(*aios));
 	if (aios == NULL) return NNG_ENOMEM;
-	int rv = nng_aio_alloc(&node->resend_aio, bridge_resend_cb, node);
-	if (rv != 0) {
+	int rv;
+	bridge_resend_slot *slots = nng_zalloc(size * sizeof(*slots));
+	if (slots == NULL) {
 		nng_free(aios, size * sizeof(*aios));
-		return rv;
+		return NNG_ENOMEM;
+	}
+	for (size_t i = 0; i < size; ++i) {
+		slots[i].node = node;
+		if ((rv = nng_aio_alloc(&slots[i].aio, bridge_resend_cb, &slots[i])) != 0) {
+			while (i > 0) nng_aio_free(slots[--i].aio);
+			nng_free(slots, size * sizeof(*slots));
+			nng_free(aios, size * sizeof(*aios));
+			return rv;
+		}
 	}
 	for (size_t i = 0; i < size; ++i) {
 		if ((rv = nng_aio_alloc(&aios[i], bridge_send_cb, node)) != 0) {
 			while (i > 0) nng_aio_free(aios[--i]);
+			for (size_t j = 0; j < size; ++j) nng_aio_free(slots[j].aio);
+			nng_free(slots, size * sizeof(*slots));
 			nng_free(aios, size * sizeof(*aios));
-			nng_aio_free(node->resend_aio);
-			node->resend_aio = NULL;
 			return rv;
 		}
 	}
+	node->resend_slots = slots;
+	node->resend_count = size;
 	node->bridge_aio = aios;
 	node->bridge_aio_count = size;
 	return 0;
@@ -95,9 +120,10 @@ bridge_aio_init(conf_bridge_node *node, uint64_t count)
 static void
 bridge_resend_on_connect(conf_bridge_node *node)
 {
-	if (!node->busy && node->ctx_msgs != NULL && !nng_lmq_empty(node->ctx_msgs)) {
-		node->busy = true;
-		nng_sleep_aio(0, node->resend_aio);
+	bridge_resend_slot *slots = node->resend_slots;
+	if (slots != NULL && !slots[0].busy && node->ctx_msgs != NULL && !nng_lmq_empty(node->ctx_msgs)) {
+		slots[0].busy = true;
+		nng_sleep_aio(0, slots[0].aio);
 	}
 }
 
@@ -1733,14 +1759,21 @@ bridge_can_send(conf_bridge_node *node)
 static void
 bridge_resend_next_locked(conf_bridge_node *node)
 {
-	nng_msg *msg;
-	if (node->busy || node->ctx_msgs == NULL || !bridge_can_send(node) ||
-	    nng_lmq_get(node->ctx_msgs, &msg) != 0)
+	bridge_resend_slot *slots = node->resend_slots;
+	if (slots == NULL || node->ctx_msgs == NULL)
 		return;
-	node->busy = true;
-	nng_aio_set_msg(node->resend_aio, msg);
-	nng_aio_set_timeout(node->resend_aio, node->cancel_timeout);
-	nng_send_aio(*(nng_socket *) node->sock, node->resend_aio);
+	// start as many parallel sends as there are idle slots and queued msgs
+	for (size_t i = 0; i < node->resend_count; ++i) {
+		nng_msg *msg;
+		if (slots[i].busy)
+			continue;
+		if (!bridge_can_send(node) || nng_lmq_get(node->ctx_msgs, &msg) != 0)
+			return;
+		slots[i].busy = true;
+		nng_aio_set_msg(slots[i].aio, msg);
+		nng_aio_set_timeout(slots[i].aio, node->cancel_timeout);
+		nng_send_aio(*(nng_socket *) node->sock, slots[i].aio);
+	}
 }
 
 void
@@ -1757,9 +1790,10 @@ bridge_send_cb(void *arg)
 static void
 bridge_resend_cb(void *arg)
 {
-	conf_bridge_node *node = arg;
+	bridge_resend_slot *slot = arg;
+	conf_bridge_node   *node = slot->node;
 	nng_mtx_lock(node->mtx);
-	node->busy = false;
+	slot->busy = false;
 	bridge_resend_next_locked(node);
 	nng_mtx_unlock(node->mtx);
 }
